@@ -68,13 +68,11 @@ func TestLightBatchDispatch(t *testing.T) {
 	defer func() { lightFrameHandoff = policy }()
 	SetLightFrameHandoff("GetImpr", 8<<10)
 	for _, tc := range []struct {
-		name   string
-		start  time.Time
-		inline bool
+		name    string
+		serving bool
 	}{
-		{"time available", time.Now().Add(time.Hour), true},
-		{"expired budget", time.Now().Add(-time.Second), false},
-		{"heavy handoff or shutdown", time.Time{}, false},
+		{"serving", true},
+		{"shutdown", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var batch stagedBatch
@@ -116,32 +114,132 @@ func TestLightBatchDispatch(t *testing.T) {
 			// Simulate readall on HUP adding one more frame after admission.
 			appended.inputBuffer.WriteBinary(testLightMethodFrame(7, "GetImpr"))
 			appended.inputBuffer.Flush()
-			batch.stagedRequest.serveLight()
+			// A first callback could depend on any of the held requests. All
+			// of them must be independently runnable before it is invoked.
+			batch.drainLight(tc.serving)
+			first.submitLocked(connectionWork{request: batch.request, light: true})
 			batch.stagedRequest = stagedRequest{}
-			batch.drainLight(tc.start)
 			for _, job := range batch.light {
 				if job.conn != nil || job.request != nil {
 					t.Fatal("poller retained a dispatched connection")
 				}
 			}
-			if batch.count != 0 || len(appended.worker.jobs) != 1 || (len(light.worker.jobs) == 0) != tc.inline || (len(last.worker.jobs) == 0) != tc.inline {
-				t.Fatalf("unexpected routes: %d held, queued %d/%d/%d", batch.count, len(appended.worker.jobs), len(light.worker.jobs), len(last.worker.jobs))
+			if batch.count != 0 || len(seen) != 0 {
+				t.Fatalf("held %d requests, executed %v on the reader", batch.count, seen)
 			}
 			for _, c := range []*connection{first, heavy, appended, light, last, overflow} {
-				if len(c.worker.jobs) > 0 {
-					c.runWorkerTask(<-c.worker.jobs)
+				if len(c.worker.jobs) != 1 {
+					t.Fatal("connection was not independently dispatched")
 				}
+				work := <-c.worker.jobs
+				wantLight := c == first || (tc.serving && (c == light || c == last))
+				if work.light != wantLight {
+					t.Fatalf("single-frame work %t, want %t", work.light, wantLight)
+				}
+				c.runWorkerTask(work)
 				if !c.isUnlock(processing) {
 					t.Fatal("connection still owns processing")
 				}
 			}
 			want := []uint32{1, 2, 3, 7, 4, 5, 6}
-			if tc.inline {
-				want = []uint32{1, 4, 5, 2, 3, 7, 6}
-			}
 			if !reflect.DeepEqual(seen, want) {
 				t.Fatalf("dispatch order %v, want %v", seen, want)
 			}
 		})
+	}
+}
+
+// Completing between the batch deadline and the watchdog must train the
+// dispatch policy too. Set the deadline directly to avoid timer scheduling.
+func TestLightCallbackBudget(t *testing.T) {
+	var p defaultPoll
+	g := lightReaderGuard{}
+	for _, tc := range []struct {
+		until time.Duration
+		skip  int
+	}{
+		{time.Hour, 0}, {-time.Hour, 0}, {-time.Hour, 0}, {time.Hour, 0},
+		{-time.Hour, 0}, {-time.Hour, 0}, {-time.Hour, 0}, {-time.Hour, 16},
+		{-time.Hour, 64}, {time.Hour, 0},
+	} {
+		g.deadline = time.Now().Add(tc.until)
+		c := &connection{inputBuffer: NewLinkBuffer(), operator: new(FDOperator)}
+		c.lock(processing)
+		c.inputBuffer.WriteBinary([]byte{1})
+		c.inputBuffer.Flush()
+		job := stagedRequest{c, func(_ context.Context, conn Connection) error {
+			conn.Reader().Skip(1)
+			return conn.Reader().Release()
+		}}
+		if g.serve(&p, job) || !c.isUnlock(processing) || g.backoff != tc.skip || g.skip != tc.skip {
+			t.Fatalf("after callback with deadline offset %v: skip=%d backoff=%d", tc.until, g.skip, g.backoff)
+		}
+		c.inputBuffer.Close()
+		for i := 0; i < tc.skip; i++ {
+			if g.begin(nil, nil) {
+				t.Fatal("unexpected direct callback during backoff")
+			}
+		}
+	}
+}
+
+// The first callback waits for a peer from the same epoll batch. Both
+// processing locks have already been acquired when the direct path starts.
+func TestLightBatchTakeoverReleasesSibling(t *testing.T) {
+	old := lightFrameHandoff
+	defer func() { lightFrameHandoff = old }()
+	SetLightFrameHandoff("GetImpr", 8<<10)
+	fd, err := openPoll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fd.(*defaultPoll)
+	p.Reset(128, barriercap)
+	h := &readerHandoff{turn: make(chan struct{}), done: make(chan struct{})}
+	// An idle poller must stop its watchdog clock and still be able to
+	// transfer the very first blocked callback when traffic resumes.
+	h.light.wake = make(chan struct{}, 1)
+	go h.light.watch(p, h)
+	limit := time.Now().Add(time.Second)
+	for !h.light.sleeping.Load() {
+		if time.Now().After(limit) {
+			t.Fatal("idle light-frame watchdog did not park")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	sibling := make(chan struct{})
+	stage := func(id uint32, fn func()) *connection {
+		c := &connection{onEvent: onEvent{ctx: context.Background()}, inputBuffer: NewLinkBuffer(), operator: new(FDOperator),
+			batchWrites: true, frames: &frameAdmission{inlineComplete: true, stageOnPoller: true}}
+		c.inputBuffer.WriteBinary(testLightMethodFrame(id, "GetImpr"))
+		c.inputBuffer.Flush()
+		c.onProcessWithStage(nil, func(_ context.Context, conn Connection) error {
+			conn.Reader().Skip(256)
+			conn.Reader().Release()
+			fn()
+			return nil
+		}, &p.staged)
+		return c
+	}
+	first := stage(1, func() {
+		select {
+		case <-sibling:
+		case <-time.After(2 * time.Second):
+			t.Error("another staged light frame could not run")
+		}
+	})
+	stage(2, func() { close(sibling) })
+	job := p.staged.stagedRequest
+	p.staged.stagedRequest = stagedRequest{}
+	if !h.light.begin(p, h) || !h.light.serve(p, job) || !first.isUnlock(processing) {
+		t.Fatal("stalled owner did not retire after takeover")
+	}
+	if err = p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.done:
+	case <-time.After(time.Second):
+		t.Fatal("replacement reader did not close")
 	}
 }

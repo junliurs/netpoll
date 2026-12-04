@@ -101,6 +101,7 @@ type partialFrame struct {
 }
 
 var frameDiagnostics struct {
+	lightDirect, lightTakeovers, lightOverBudget                 atomic.Uint64
 	complete, deferred, resumed, expired, closing, timed, bypass atomic.Uint64
 	inlineComplete, inlineFallback, inlineSkipped                atomic.Uint64
 	inlineEligible, inlineWriteWait                              atomic.Uint64
@@ -122,6 +123,9 @@ func frameDiagnosticValues() map[string]uint64 {
 		"reader_handoff": frameDiagnostics.readerHandoff.Load(), "reader_busy": frameDiagnostics.readerBusy.Load(),
 		"prefix_bypass":      frameDiagnostics.bypass.Load(),
 		"frame_ready":        frameDiagnostics.complete.Load(),
+		"light_direct":       frameDiagnostics.lightDirect.Load(),
+		"light_takeovers":    frameDiagnostics.lightTakeovers.Load(),
+		"light_over_budget":  frameDiagnostics.lightOverBudget.Load(),
 		"inline_eligible":    frameDiagnostics.inlineEligible.Load(),
 		"inline_complete":    frameDiagnostics.inlineComplete.Load(),
 		"inline_write_wait":  frameDiagnostics.inlineWriteWait.Load(),

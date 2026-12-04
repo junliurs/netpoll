@@ -31,6 +31,7 @@ var connWorkerDiagnostics struct{ plans, submitted, excess atomic.Uint64 }
 type connectionWork struct {
 	connect OnConnect
 	request OnRequest
+	light   bool
 }
 
 type connectionWorker struct {
@@ -109,5 +110,5 @@ func (c *connection) runWorkerTask(work connectionWork) {
 			runner.RunTask(ctx, func() { panic(v) })
 		}
 	}()
-	c.processTask(work.connect, work.request)
+	c.processTask(work)
 }

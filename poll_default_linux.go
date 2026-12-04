@@ -20,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 )
 
 func openPoll() (Poll, error) {
@@ -91,14 +90,23 @@ func (a *pollArgs) reset(size, caps int) {
 // Wait implements Poll.
 func (p *defaultPoll) Wait() (err error) {
 	p.Reset(128, barriercap)
-	if standbyReaders != 0 && ttHeaderFramePort != 0 {
+	if ttHeaderFramePort != 0 {
 		return p.serveWithHandoff()
 	}
 	_, err = p.readEvents(nil, false)
 	return err
 }
 
-func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bool) (closed bool, err error) {
+type pollExit uint8
+
+const (
+	pollHandedOff pollExit = iota
+	pollClosed
+	pollReplaced // the light-frame timer transferred this reader's role
+)
+
+func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bool) (pollExit, error) {
+	var err error
 	caps, msec, n := barriercap, -1, 0
 	// wait
 	for {
@@ -111,7 +119,7 @@ func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bo
 		probe := msec == 0
 		n, err = EpollWait(p.fd, p.events, msec)
 		if err != nil && err != syscall.EINTR {
-			return true, err
+			return pollClosed, err
 		}
 		if n <= 0 {
 			if diagEnabled && probe {
@@ -144,9 +152,9 @@ func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bo
 				job := p.staged.stagedRequest
 				p.staged.stagedRequest = stagedRequest{}
 				job.conn.submitLocked(connectionWork{request: job.request})
-				p.staged.drainLight(time.Time{})
+				p.staged.drainLight(false)
 			}
-			return true, nil
+			return pollClosed, nil
 		}
 		// we can make sure that there is no op remaining if Handler finished
 		p.opcache.free()
@@ -157,30 +165,26 @@ func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bo
 			if n == p.size && p.size < 128*1024 {
 				p.Reset(p.size<<1, caps)
 			}
-			if job.conn.canServeLight() {
-				if p.staged.count == 0 {
-					job.serveLight()
-					continue
+			work := connectionWork{request: job.request, light: job.conn.canServeLight()}
+			if work.light && owners != nil && owners.light.begin(p, owners) {
+				if owners.light.serve(p, job) {
+					return pollReplaced, nil
 				}
-				start := time.Now()
-				job.serveLight()
-				p.staged.drainLight(start)
 				continue
 			}
-			// Release every extra processing lock before transferring the poller.
-			p.staged.drainLight(time.Time{})
+			p.staged.drainLight(true)
 			if owners == nil {
-				job.conn.submitLocked(connectionWork{request: job.request})
+				job.conn.submitLocked(work)
 				if startOnFirstCandidate {
 					// The whole epoll batch has been drained. Start the
 					// controller after dispatch, with no descriptor held.
-					return false, nil
+					return pollHandedOff, nil
 				}
 				continue
 			}
 			if owners.auto != nil {
-				if owners.dispatchAdaptive(job) {
-					return false, nil
+				if owners.dispatchAdaptive(job.conn, work) {
+					return pollHandedOff, nil
 				}
 				continue
 			}
@@ -189,13 +193,13 @@ func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bo
 				if diagEnabled {
 					frameDiagnostics.readerHandoff.Add(1)
 				}
-				job.conn.runWorkerTask(connectionWork{request: job.request})
-				return false, nil
+				job.conn.runWorkerTask(work)
+				return pollHandedOff, nil
 			default:
 				if diagEnabled {
 					frameDiagnostics.readerBusy.Add(1)
 				}
-				job.conn.submitLocked(connectionWork{request: job.request})
+				job.conn.submitLocked(work)
 			}
 		}
 	}

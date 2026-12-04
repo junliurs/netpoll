@@ -845,13 +845,15 @@ func TestConnectionServerClose(t *testing.T) {
 		go func() {
 			conn, err := DialConnection("tcp", address, time.Second)
 			MustNil(t, err)
-			err = conn.SetOnRequest(clientOnRequest)
-			MustNil(t, err)
-			conn.AddCloseCallback(func(connection Connection) error {
+			err = conn.AddCloseCallback(func(connection Connection) error {
 				t.Logf("client.CloseCallback: addr=%s", connection.LocalAddr())
 				defer wg.Done()
 				return nil
 			})
+			MustNil(t, err)
+			// Buffered PING can start the entire close handshake in SetOnRequest.
+			err = conn.SetOnRequest(clientOnRequest)
+			MustNil(t, err)
 		}()
 	}
 	wg.Wait()

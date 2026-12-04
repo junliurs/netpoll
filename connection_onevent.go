@@ -227,11 +227,7 @@ func (c *connection) startProcessing(onConnect OnConnect, onRequest OnRequest) {
 		if c.hasSingleCompleteFrame() {
 			c.markFrameReady()
 			if canInline(c) {
-				if diagEnabled {
-					frameDiagnostics.inlineEligible.Add(1)
-					frameDiagnostics.inlineComplete.Add(1)
-				}
-				c.processTaskInline(onRequest, false)
+				c.submitLocked(connectionWork{request: onRequest, light: true})
 				return
 			}
 			if diagEnabled {
@@ -241,7 +237,7 @@ func (c *connection) startProcessing(onConnect OnConnect, onRequest OnRequest) {
 			frameDiagnostics.inlineFallback.Add(1)
 		}
 	}
-	c.submitLocked(connectionWork{onConnect, onRequest})
+	c.submitLocked(connectionWork{connect: onConnect, request: onRequest})
 }
 
 // submitLocked hands the task to the normal worker/runner while the caller
@@ -251,14 +247,12 @@ func (c *connection) submitLocked(work connectionWork) {
 		c.worker.submit(c, work)
 		return
 	}
-	runner.RunTask(c.ctx, func() { c.processTask(work.connect, work.request) })
+	runner.RunTask(c.ctx, func() { c.processTask(work) })
 }
 
-// processTaskInline runs one admitted request on the poller goroutine. The
-// caller has already verified that exactly one complete TTHeader frame is
-// buffered, so onRequest cannot wait for more bytes from the same poller.
-// Any trailing bytes are handed back to the normal worker path.
-func (c *connection) processTaskInline(onRequest OnRequest, handOffWrite bool) (waitingForWrite bool, phaseStart, handlerDone int64) {
+// processTaskInline runs one admitted frame on the current executor. The epoll
+// reader remains available while user code or its synchronous callees block.
+func (c *connection) processTaskInline(onRequest OnRequest) (waitingForWrite bool, phaseStart, handlerDone int64) {
 	panicked := true
 	flushDone := false
 	if diagEnabled {
@@ -303,7 +297,7 @@ func (c *connection) processTaskInline(onRequest OnRequest, handOffWrite bool) (
 	}
 	if c.batchWrites {
 		flushDone = true
-		if c.flushBatch(handOffWrite) {
+		if c.flushBatch(true) {
 			// The worker takes both locks and completes the write.
 			panicked = false
 			return true, phaseStart, handlerDone
@@ -338,10 +332,19 @@ func (c *connection) processTaskInline(onRequest OnRequest, handOffWrite bool) (
 	return
 }
 
-func (c *connection) processTask(onConnect OnConnect, onRequest OnRequest) {
+func (c *connection) processTask(work connectionWork) {
 	if f := c.frames; f != nil && f.queueWaits != nil {
 		f.observeWorkerStart()
 	}
+	if work.light {
+		if diagEnabled {
+			frameDiagnostics.inlineEligible.Add(1)
+			frameDiagnostics.inlineComplete.Add(1)
+		}
+		c.serveLightFrame(work.request)
+		return
+	}
+	onConnect, onRequest := work.connect, work.request
 	panicked := true
 	defer func() {
 		if !panicked {

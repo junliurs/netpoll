@@ -4,7 +4,6 @@ package netpoll
 
 import (
 	"encoding/binary"
-	"time"
 
 	"github.com/cloudwego/netpoll/internal/runner"
 )
@@ -17,8 +16,8 @@ type lightFramePolicy struct {
 var lightFrameHandoff *lightFramePolicy
 
 // SetLightFrameHandoff selects a lightweight unary method before serving.
-// After releasing the fd locks, a poller may run a small batch of validated
-// light calls. Only the first staged request can use a replacement reader.
+// Matched frames use single-frame serving and can hand off a blocked write.
+// On Linux a timed ownership transfer protects the direct callback path.
 func SetLightFrameHandoff(method string, maxFrameBytes int) {
 	lightFrameHandoff = &lightFramePolicy{method: method, maxFrameBytes: maxFrameBytes}
 }
@@ -44,33 +43,18 @@ func (b *stagedBatch) addLight(c *connection, request OnRequest) bool {
 	return true
 }
 
-func (j stagedRequest) serveLight() {
-	if diagEnabled {
-		frameDiagnostics.inlineEligible.Add(1)
-		frameDiagnostics.inlineComplete.Add(1)
-	}
-	j.conn.serveLightFrame(j.request)
-}
-
-// A zero start sends all held connections directly to their workers. The
-// budget limits when another callback can start. A running callback can overrun it.
-func (b *stagedBatch) drainLight(start time.Time) {
-	const budget = 100 * time.Microsecond
+// Dispatch each held connection independently before transferring the poller.
+// A callback can synchronously wait for another frame from the same batch.
+func (b *stagedBatch) drainLight(serving bool) {
 	for i := 0; i < b.count; i++ {
 		job := b.light[i]
 		b.light[i] = stagedRequest{}
 		// A final read on HUP may have appended another frame since admission.
-		if !start.IsZero() && time.Since(start) < budget && job.conn.IsActive() && job.conn.canServeLight() {
-			if diagEnabled {
-				frameDiagnostics.batchLightInline.Add(1)
-			}
-			job.serveLight()
-		} else {
-			if diagEnabled {
-				frameDiagnostics.batchLightWorker.Add(1)
-			}
-			job.conn.submitLocked(connectionWork{request: job.request})
+		light := serving && job.conn.IsActive() && job.conn.canServeLight()
+		if diagEnabled {
+			frameDiagnostics.batchLightWorker.Add(1)
 		}
+		job.conn.submitLocked(connectionWork{request: job.request, light: light})
 	}
 	b.count = 0
 }
@@ -79,11 +63,11 @@ func (c *connection) serveLightFrame(request OnRequest) {
 	ctx := c.ctx
 	defer func() {
 		if v := recover(); v != nil {
-			// processTaskInline has already closed the offending connection.
+			// processTaskInline already closed the connection.
 			runner.RunTask(ctx, func() { panic(v) })
 		}
 	}()
-	wait, phaseStart, handlerDone := c.processTaskInline(request, true)
+	wait, phaseStart, handlerDone := c.processTaskInline(request)
 	if !wait {
 		return
 	}

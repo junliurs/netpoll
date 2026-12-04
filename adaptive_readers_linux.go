@@ -30,7 +30,7 @@ type adaptiveReaders struct {
 
 // A successful handoff starts the handler on the former reader. Each transfer
 // must have a ready receiver, even when the policy has just granted a new slot.
-func (h *readerHandoff) dispatchAdaptive(job stagedRequest) bool {
+func (h *readerHandoff) dispatchAdaptive(c *connection, work connectionWork) bool {
 	a := h.auto
 	a.sequence++
 	sample := a.sequence%16 == 0
@@ -52,7 +52,7 @@ func (h *readerHandoff) dispatchAdaptive(job stagedRequest) bool {
 				if diagEnabled {
 					frameDiagnostics.readerHandoff.Add(1)
 				}
-				job.conn.runWorkerTask(connectionWork{request: job.request})
+				c.runWorkerTask(work)
 				a.inHandler.Add(-1)
 				return true
 			default:
@@ -70,10 +70,10 @@ func (h *readerHandoff) dispatchAdaptive(job stagedRequest) bool {
 	}
 	if sample {
 		a.lastQueueSample = a.sequence
-		job.conn.frames.queueWaits = &a.queueWaits
-		job.conn.frames.queuedAt = time.Now()
+		c.frames.queueWaits = &a.queueWaits
+		c.frames.queuedAt = time.Now()
 	}
-	job.conn.submitLocked(connectionWork{request: job.request})
+	c.submitLocked(work)
 	return false
 }
 

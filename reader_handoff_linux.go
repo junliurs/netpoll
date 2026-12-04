@@ -23,10 +23,11 @@ func parseStandbyReaders(value string) int {
 // Exactly one goroutine owns the descriptor, barriers and operator cache.
 // Sending on turn transfers that ownership before the sender enters user code.
 type readerHandoff struct {
-	turn chan struct{}
-	done chan struct{}
-	err  error
-	auto *adaptiveReaders
+	turn  chan struct{}
+	done  chan struct{}
+	err   error
+	auto  *adaptiveReaders
+	light lightReaderGuard
 }
 
 func (p *defaultPoll) enableReaderHandoff(op *FDOperator, c *connection) {
@@ -40,21 +41,23 @@ func (p *defaultPoll) enableReaderHandoff(op *FDOperator, c *connection) {
 
 func (p *defaultPoll) serveWithHandoff() error {
 	var auto *adaptiveReaders
-	if standbyReaders == autoStandbyReaders {
-		if diagEnabled {
+	if standbyReaders == autoStandbyReaders || standbyReaders == 0 {
+		if diagEnabled && standbyReaders == autoStandbyReaders {
 			auto = new(adaptiveReaders)
 			diagnosticReaderPollers.Store(auto, p.fd)
 			defer diagnosticReaderPollers.Delete(auto)
 		}
-		// Pollers serving other listeners or only light frames need neither
-		// handoff channels nor a controller until the first worker candidate.
-		if closed, err := p.readEvents(nil, true); closed {
+		// Allocate handoff channels and start the controller only when this
+		// poller sees its first eligible request.
+		if result, err := p.readEvents(nil, true); result == pollClosed {
 			return err
 		}
-		if auto == nil {
-			auto = new(adaptiveReaders)
+		if standbyReaders == autoStandbyReaders {
+			if auto == nil {
+				auto = new(adaptiveReaders)
+			}
+			auto.retire = make(chan struct{}, maxAutoReaders)
 		}
-		auto.retire = make(chan struct{}, maxAutoReaders)
 	}
 	h := &readerHandoff{turn: make(chan struct{}), done: make(chan struct{}), auto: auto}
 	if auto != nil {
@@ -86,8 +89,11 @@ func (h *readerHandoff) run(p *defaultPoll, owner bool) {
 				}
 			}
 		}
-		closed, err := p.readEvents(h, false)
-		if closed {
+		result, err := p.readEvents(h, false)
+		switch result {
+		case pollReplaced:
+			return
+		case pollClosed:
 			h.err = err
 			close(h.done)
 			return

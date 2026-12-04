@@ -106,6 +106,23 @@ func testHandoffConnections(t *testing.T, light bool, readers int) {
 			entered <- id
 			<-release
 		}
+		// The synchronous client response on another descriptor belongs to
+		// the same single epoll instance as this validated light frame.
+		if id == 42 {
+			downstream, err := NewDialer().DialConnection("tcp4", ln.Addr().String(), time.Second)
+			if err != nil {
+				return err
+			}
+			defer downstream.Close()
+			downstream.SetReadTimeout(time.Second)
+			if _, err = downstream.Write(testLightMethodFrame(43, "GetImpr")); err != nil {
+				return err
+			}
+			b, err := downstream.Reader().Next(4)
+			if err != nil || binary.BigEndian.Uint32(b) != 43 {
+				return io.ErrUnexpectedEOF
+			}
+		}
 		if id == 10 {
 			close(extraRead)
 			next, err := r.Next(256)
@@ -182,7 +199,7 @@ func testHandoffConnections(t *testing.T, light bool, readers int) {
 		frame := testTCPFrame(id)
 		if light {
 			method := "AddImpr"
-			if id == 4 || id == 20 || id == 21 || id == 30 {
+			if id == 42 || id == 4 || id == 20 || id == 21 || id == 30 {
 				method = "GetImpr"
 			}
 			frame = testLightMethodFrame(id, method)
@@ -236,6 +253,10 @@ func testHandoffConnections(t *testing.T, light bool, readers int) {
 		if frameDiagnostics.inlineComplete.Load() != direct+1 {
 			t.Fatal("light method did not run directly")
 		}
+	}
+	if light {
+		send(2, 42)
+		receive(2, 42)
 	}
 	unblock()
 	receive(0, 1)
