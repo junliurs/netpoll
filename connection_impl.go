@@ -300,6 +300,26 @@ func (c *connection) Flush() error {
 	return c.flush()
 }
 
+// FlushSync sends all buffered data and waits for the write result, bypassing
+// the deferred batch flush. A governed RPC uses it when the lifecycle must
+// complete with the real send error instead of the batch epilogue's result.
+func (c *connection) FlushSync() error {
+	if !c.IsActive() {
+		return Exception(ErrConnClosed, "when flush sync")
+	}
+
+	if !c.lock(flushing) {
+		return Exception(ErrConcurrentAccess, "when flush sync")
+	}
+	defer c.unlock(flushing)
+
+	c.outputBuffer.Flush()
+	// Send output queued by earlier requests in the same batch as well, and
+	// keep the batch epilogue from sending it a second time.
+	c.flushPending.Store(false)
+	return c.flush()
+}
+
 // finishBatchFlush sends the responses accumulated by one processing batch with
 // a single sendmsg. The caller still holds the processing lock.
 func (c *connection) finishBatchFlush() {
