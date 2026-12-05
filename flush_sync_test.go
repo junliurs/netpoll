@@ -4,7 +4,6 @@ package netpoll
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"syscall"
 	"testing"
@@ -12,11 +11,11 @@ import (
 )
 
 // Under adaptive admission Flush defers the send to the batch epilogue and
-// reports success before the write result is known. FlushSync must report the
-// real short-write error so a governed caller can complete with it.
+// reports success before the write result is known. FlushSync and FlushDeferred
+// must report the real short-write error to a governed caller.
 func TestFlushSyncReportsShortWriteError(t *testing.T) {
-	for _, sync := range []bool{false, true} {
-		t.Run(fmt.Sprintf("sync=%v", sync), func(t *testing.T) {
+	for _, mode := range []string{"flush", "sync", "deferred"} {
+		t.Run(mode, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -49,14 +48,28 @@ func TestFlushSyncReportsShortWriteError(t *testing.T) {
 					results <- err
 					return err
 				}
-				var flushErr error
-				if sync {
-					flushErr = c.(*connection).FlushSync()
-				} else {
-					flushErr = c.Writer().Flush()
+				switch mode {
+				case "sync":
+					flushErr := c.(*connection).FlushSync()
+					results <- flushErr
+					return flushErr
+				case "deferred":
+					deferred, flushErr := c.(*connection).FlushDeferred(func(err error) {
+						results <- err
+					})
+					if flushErr != nil {
+						results <- flushErr
+						return flushErr
+					}
+					if !deferred {
+						t.Error("adaptive connection did not defer the flush")
+					}
+					return nil
+				default:
+					flushErr := c.Writer().Flush()
+					results <- flushErr
+					return flushErr
 				}
-				results <- flushErr
-				return flushErr
 			}, opts...)
 			if err != nil {
 				t.Fatal(err)
@@ -82,11 +95,8 @@ func TestFlushSyncReportsShortWriteError(t *testing.T) {
 
 			select {
 			case got := <-results:
-				if sync {
-					if got == nil {
-						t.Fatal("FlushSync reported success for a stalled response")
-					}
-				} else {
+				switch mode {
+				case "flush":
 					if got != nil {
 						t.Fatalf("Flush returned %v, want the deferred success", got)
 					}
@@ -94,6 +104,10 @@ func TestFlushSyncReportsShortWriteError(t *testing.T) {
 					case <-disconnected:
 					case <-time.After(time.Second):
 						t.Fatal("missing close from the deferred write")
+					}
+				default:
+					if got == nil {
+						t.Fatalf("%s reported success for a stalled response", mode)
 					}
 				}
 			case <-time.After(time.Second):

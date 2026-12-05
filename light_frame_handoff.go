@@ -85,6 +85,7 @@ func (c *connection) serveLightFrame(request OnRequest) {
 		if phaseStart != 0 {
 			finishFramePhase(phaseStart, handlerDone, true)
 		}
+		c.finishFlushDone(err)
 		if err != nil && c.IsActive() {
 			c.Close()
 		}
