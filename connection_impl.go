@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,17 @@ const (
 	connStateConnected    = 1
 	connStateDisconnected = 2
 )
+
+const (
+	noPendingFlush uint32 = iota
+	pendingFlush
+	pendingFlushWithCallbacks
+)
+
+type flushCompletion struct {
+	end  int
+	done func(error)
+}
 
 // connection is the implementation of Connection
 type connection struct {
@@ -64,8 +76,9 @@ type connection struct {
 	batchWrites        bool
 
 	batchFlush   atomic.Bool // The processing goroutine defers response flushes to the end of its event batch.
-	flushPending atomic.Bool // Output was flushed into the link buffer but not sent yet.
-	flushDone    []func(error)
+	flushPending atomic.Uint32
+	flushDone    []flushCompletion // Protected by the flushing lock.
+	flushBytes   int               // Buffered bytes at the start of a tracked send.
 }
 
 var batchFlushSetting = os.Getenv("NETPOLL_BATCH_FLUSH")
@@ -293,16 +306,18 @@ func (c *connection) Flush() error {
 	}
 	defer c.unlock(flushing)
 
-	c.outputBuffer.Flush()
 	if c.batchFlush.Load() {
-		c.flushPending.Store(true)
+		c.outputBuffer.Flush()
+		if len(c.flushDone) == 0 {
+			c.flushPending.Store(pendingFlush)
+		}
 		return nil
 	}
-	return c.flush()
+	return c.flushSyncLocked()
 }
 
 // FlushSync sends all buffered data and waits for the write result, bypassing
-// the deferred batch flush.
+// the batch flush when no completion is queued for OnRequest's epilogue.
 func (c *connection) FlushSync() error {
 	if !c.IsActive() {
 		return Exception(ErrConnClosed, "when flush sync")
@@ -311,20 +326,23 @@ func (c *connection) FlushSync() error {
 	if !c.lock(flushing) {
 		return Exception(ErrConcurrentAccess, "when flush sync")
 	}
+	defer c.unlock(flushing)
+	return c.flushSyncLocked()
+}
 
+func (c *connection) flushSyncLocked() error {
+	if len(c.flushDone) != 0 {
+		return Exception(ErrConcurrentAccess, "when a deferred flush is pending")
+	}
 	c.outputBuffer.Flush()
-	// Send output queued by earlier requests in the same batch as well, and
-	// keep the batch epilogue from sending it a second time.
-	c.flushPending.Store(false)
-	err := c.flush()
-	c.unlock(flushing)
-	c.finishFlushDone(err)
-	return err
+	c.flushPending.Store(noPendingFlush)
+	return c.flush()
 }
 
 // FlushDeferred flushes buffered output and reports the real write result
-// through done. When the connection is batching, the send belongs to the batch
-// epilogue and deferred is true; otherwise the write happens now.
+// through done when batching. The completion runs after the current OnRequest
+// returns and before the next one starts. Otherwise the write happens now and
+// the result is returned directly. A nil callback uses a synchronous flush.
 func (c *connection) FlushDeferred(done func(error)) (deferred bool, err error) {
 	if !c.IsActive() {
 		return false, Exception(ErrConnClosed, "when flush")
@@ -333,31 +351,63 @@ func (c *connection) FlushDeferred(done func(error)) (deferred bool, err error) 
 	if !c.lock(flushing) {
 		return false, Exception(ErrConcurrentAccess, "when flush")
 	}
+	defer c.unlock(flushing)
 
-	c.outputBuffer.Flush()
-	if !c.batchFlush.Load() {
-		err = c.flush()
-		c.unlock(flushing)
-		return false, err
+	if !c.batchFlush.Load() || done == nil {
+		return false, c.flushSyncLocked()
 	}
-	c.flushPending.Store(true)
-	c.flushDone = append(c.flushDone, done)
-	c.unlock(flushing)
+	c.outputBuffer.Flush()
+	c.flushDone = append(c.flushDone, flushCompletion{end: c.outputBuffer.Len(), done: done})
+	c.flushPending.Store(pendingFlushWithCallbacks)
 	return true, nil
 }
 
-// finishFlushDone reports the batch write result to the deferred callers.
-// A holder of the flush lock keeps the queue and reports after its own write.
-func (c *connection) finishFlushDone(err error) {
-	if !c.lock(flushing) {
-		return
-	}
+// finishBatchWrite takes ownership of the completions before releasing the
+// flush lock. The processing owner can then run them without the write lock.
+func (c *connection) finishBatchWrite(err error) {
 	done := c.flushDone
+	written := 0
+	if len(done) != 0 {
+		if err != nil {
+			// A poller write may still be acknowledging bytes after a timeout.
+			// Quiesce its operator before reading the final progress.
+			_ = c.operator.Control(PollDetach)
+			c.operator.unused()
+		}
+		written = c.flushBytes - c.outputBuffer.Len()
+	}
 	c.flushDone = nil
 	c.unlock(flushing)
-	for _, fn := range done {
-		fn(err)
+	if err != nil && c.IsActive() {
+		c.Close()
 	}
+	if !runFlushCompletions(done, written, err) && c.IsActive() {
+		c.Close()
+	}
+}
+
+func runFlushCompletions(done []flushCompletion, written int, err error) (completed bool) {
+	completed = true
+	for _, flush := range done {
+		flushErr := err
+		if flush.end <= written {
+			flushErr = nil
+		}
+		if !runFlushCompletion(flush.done, flushErr) {
+			completed = false
+		}
+	}
+	return completed
+}
+
+func runFlushCompletion(done func(error), err error) (completed bool) {
+	defer func() {
+		if !completed {
+			logger.Printf("NETPOLL: deferred write callback panicked: %v\n%s", recover(), debug.Stack())
+		}
+	}()
+	done(err)
+	return true
 }
 
 // finishBatchFlush sends the responses accumulated by one processing batch with
@@ -370,11 +420,21 @@ func (c *connection) finishBatchFlush() {
 // worker which waits for EPOLLOUT. Only one request can own the pending write.
 func (c *connection) flushBatch(handOffWrite bool) bool {
 	c.batchFlush.Store(false)
-	if !c.flushPending.Swap(false) {
+	pending := c.flushPending.Load()
+	if pending == noPendingFlush {
 		return false
 	}
 	if !c.lock(flushing) {
+		if pending == pendingFlushWithCallbacks {
+			// A second writer interrupted the batch. Close wakes that writer
+			// and the processing owner's close callback drains the completions.
+			c.onClose()
+		}
 		return false
+	}
+	c.flushPending.Store(noPendingFlush)
+	if len(c.flushDone) != 0 {
+		c.flushBytes = c.outputBuffer.Len()
 	}
 	wait, err := c.flushReady()
 	if wait {
@@ -383,11 +443,7 @@ func (c *connection) flushBatch(handOffWrite bool) bool {
 		}
 		err = c.waitFlush()
 	}
-	c.unlock(flushing)
-	c.finishFlushDone(err)
-	if err != nil && c.IsActive() {
-		c.Close()
-	}
+	c.finishBatchWrite(err)
 	return false
 }
 
@@ -474,18 +530,25 @@ func (c *connection) Write(p []byte) (n int, err error) {
 		return 0, Exception(ErrConcurrentAccess, "when write")
 	}
 	defer c.unlock(flushing)
+	if len(c.flushDone) != 0 {
+		return 0, Exception(ErrConcurrentAccess, "when a deferred flush is pending")
+	}
 
 	dst, _ := c.outputBuffer.Malloc(len(p))
 	n = copy(dst, p)
-	c.outputBuffer.Flush()
-	err = c.flush()
+	err = c.flushSyncLocked()
 	return n, err
 }
 
 // Close implements Connection.
 func (c *connection) Close() error {
-	if c.flushPending.Load() && c.lock(flushing) {
-		_ = c.flush()
+	// A batch with completions belongs to the request epilogue. Plain batch
+	// writes can still use the existing flush-on-close behavior.
+	if c.flushPending.Load() == pendingFlush && c.lock(flushing) {
+		if c.flushPending.Load() == pendingFlush {
+			c.flushPending.Store(noPendingFlush)
+			_ = c.flush()
+		}
 		c.unlock(flushing)
 	}
 	return c.onClose()

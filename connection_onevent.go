@@ -426,7 +426,10 @@ func (c *connection) processRequestBatch(onRequest OnRequest) (transferred bool)
 		if phaseStart != 0 {
 			handlerDone = time.Now().UnixNano()
 		}
-		if c.status(closing) == user || c.Reader().Len() == 0 {
+		// A deferred completion can still be using the connection's request
+		// state. Finish the batch before dispatching another callback on it.
+		if c.status(closing) == user || c.Reader().Len() == 0 ||
+			c.flushPending.Load() == pendingFlushWithCallbacks {
 			return false
 		}
 		if c.frames != nil && c.deferFrameIfIncomplete(onRequest, false) {
@@ -441,6 +444,13 @@ func (c *connection) processRequestBatch(onRequest OnRequest) (transferred bool)
 func (c *connection) closeCallback(needLock, needDetach bool) (err error) {
 	if needLock && !c.lock(processing) {
 		return nil
+	}
+	if c.flushPending.Load() == pendingFlushWithCallbacks {
+		c.stop(flushing)
+		c.flushPending.Store(noPendingFlush)
+		done := c.flushDone
+		c.flushDone = nil
+		runFlushCompletions(done, 0, Exception(ErrConnClosed, "when closing a deferred write"))
 	}
 	if needDetach && c.operator.poll != nil { // If Close is called during OnPrepare, poll is not registered.
 		// PollDetach only happen when user call conn.Close() or poller detect error

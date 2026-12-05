@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"os/exec"
 	"syscall"
 	"testing"
 	"time"
@@ -17,11 +19,18 @@ import (
 // deferred flush hands the write to the worker continuation and reports the
 // real result there.
 func TestLightFrameDeferredWrite(t *testing.T) {
-	oldDiag := diagEnabled
-	diagEnabled = true
-	defer func() { diagEnabled = oldDiag }()
-	oldPolicy := lightFrameHandoff
-	defer func() { lightFrameHandoff = oldPolicy }()
+	if os.Getenv("NETPOLL_TEST_LIGHT_DEFERRED") != "1" {
+		// Pollers outlive a listener. Configure diagnostics before the child
+		// starts any pollers instead of changing process-wide state at runtime.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLightFrameDeferredWrite$", "-test.v")
+		cmd.Env = append(os.Environ(), "NETPOLL_TEST_LIGHT_DEFERRED=1", "NETPOLL_DIAG=1", "NETPOLL_POLLER_NUM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("light-frame test: %v\n%s", err, out)
+		}
+		return
+	}
 	SetLightFrameHandoff("Test", 8<<10)
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
