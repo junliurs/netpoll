@@ -34,10 +34,17 @@ func goRunTask(ctx context.Context, f func()) {
 }
 
 func init() {
-	// netpoll uses github.com/bytedance/gopkg/util/gopool by default
-	// if the env is set, change it to cloudwego/gopkg
-	// for most users, using the 'go' keyword directly is more suitable.
-	if yes, _ := strconv.ParseBool(os.Getenv("USE_CLOUDWEGO_GOPOOL")); yes {
+	// OnRequest is on the per-request hot path. The bytedance gopool starts a
+	// new worker goroutine for every CtxGo call while any task is pending, so
+	// a steady request stream grows a fresh goroutine stack for nearly every
+	// request. The cloudwego gopool parks workers and reuses them instead,
+	// which removes that stack-growth cost.
+	// USE_CLOUDWEGO_GOPOOL=0 restores the previous bytedance-gopool behavior.
+	useCloudWeGoGopool := true
+	if value, ok := os.LookupEnv("USE_CLOUDWEGO_GOPOOL"); ok {
+		useCloudWeGoGopool, _ = strconv.ParseBool(value)
+	}
+	if useCloudWeGoGopool {
 		RunTask = cgopool.CtxGo
 	} else {
 		RunTask = bgopool.CtxGo
