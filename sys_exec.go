@@ -57,8 +57,8 @@ func sysSocket(family, sotype, proto int) (int, error) {
 
 const barriercap = 32
 
-var scalarRead = runtime.GOOS == "linux" && os.Getenv("NETPOLL_SCALAR_READ") == "1"
-var scalarSend = runtime.GOOS == "linux" && os.Getenv("NETPOLL_SCALAR_SEND") == "1"
+var scalarRead = runtime.GOOS == "linux" && envBool(envScalarRead)
+var scalarSend = runtime.GOOS == "linux" && envBool(envScalarSend)
 
 type barrier struct {
 	bs  [][]byte

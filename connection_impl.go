@@ -19,9 +19,7 @@ package netpoll
 import (
 	"io"
 	"net"
-	"os"
 	"runtime/debug"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -81,8 +79,8 @@ type connection struct {
 	flushBytes   int               // Buffered bytes at the start of a tracked send.
 }
 
-var batchFlushSetting = os.Getenv("NETPOLL_BATCH_FLUSH")
-var recycleRXPort, _ = strconv.Atoi(os.Getenv("NETPOLL_RX_RECYCLE_PORT"))
+var batchFlushSetting = envString(envBatchFlush)
+var recycleRXPort = envInt(envRXRecyclePort, 0)
 var recycledRXTails atomic.Uint64
 
 var (

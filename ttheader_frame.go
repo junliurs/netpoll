@@ -5,29 +5,13 @@ package netpoll
 import (
 	"encoding/binary"
 	"net"
-	"os"
-	"strconv"
 	"sync/atomic"
 	"time"
 )
 
 const useTTHeaderListener = -1
 
-var ttHeaderFramePort = listenerPort("NETPOLL_TTHEADER_FRAME_PORT")
-
-// An omitted port follows the server option, even on ephemeral listeners.
-// An explicit zero disables the feature, and a positive port selects it.
-func listenerPort(name string) int {
-	value := os.Getenv(name)
-	if value == "" {
-		return useTTHeaderListener
-	}
-	port, err := strconv.Atoi(value)
-	if err != nil || port < 1 || port > 65535 {
-		return 0
-	}
-	return port
-}
+var ttHeaderFramePort = listenerPort(envTTHeaderFramePort)
 
 // A staged connection retains processing ownership until its callback finishes
 // or the normal worker takes over.

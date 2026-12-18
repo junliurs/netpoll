@@ -1,13 +1,12 @@
 package netpoll
 
 import (
-	"os"
 	"strconv"
 )
 
 const autoStandbyReaders = -1
 
-var standbyReaders = parseStandbyReaders(os.Getenv("NETPOLL_HANDOFF_READERS"))
+var standbyReaders = parseStandbyReaders(envString(envHandoffReaders))
 
 func parseStandbyReaders(value string) int {
 	if value == "" || value == "auto" {

@@ -6,31 +6,25 @@ package netpoll
 
 import (
 	"fmt"
-	"os"
-	"strconv"
 	"sync/atomic"
 	"time"
 )
 
 var (
-	// fastWaitEnabled skips the empty epoll_wait(0) probe and runtime.Gosched
-	// when the previous batch was not full, going straight back to a blocking
-	// wait. A full batch still probes non-blockingly.
-	fastWaitEnabled = os.Getenv("NETPOLL_FAST_WAIT") == "1"
 	// diagEnabled gates the counters below; the measured path has no atomics.
-	diagEnabled = os.Getenv("NETPOLL_DIAG") == "1"
+	diagEnabled = envBool(envDiag)
 	// An explicit value overrides the governed listener's inline default.
-	inlineCompleteSetting = os.Getenv("NETPOLL_INLINE_COMPLETE")
+	inlineCompleteSetting = envString(envInlineComplete)
 	// frameWantCacheEnabled keeps the parsed frame length on the connection
 	// until onRequest consumes the frame. It removes repeated prefix parsing
 	// from deferPartialFrame/hasSingleCompleteFrame; invalidated after each
 	// onRequest call.
-	frameWantCacheEnabled = os.Getenv("NETPOLL_FRAME_WANT_CACHE") == "1"
+	frameWantCacheEnabled = envBool(envFrameWantCache)
 	// phaseSampleEvery samples 1/N requests for frame-ready -> worker-start,
 	// worker-start -> handler-done and handler-done -> flush-done. Zero
 	// disables sampling; only sampled requests call time.Now.
 	phaseSampleEvery = func() uint64 {
-		n, _ := strconv.ParseUint(os.Getenv("NETPOLL_PHASE_SAMPLE_EVERY"), 10, 32)
+		n := envUint64(envPhaseSampleEvery, 0)
 		if n < 2 || n&(n-1) != 0 {
 			return 0
 		}
@@ -59,7 +53,7 @@ func canInline(c Connection) bool {
 // It must be applied before the first connection is created, so package init
 // is the only safe point.
 func init() {
-	if n, err := strconv.Atoi(os.Getenv("NETPOLL_POLLER_NUM")); err == nil && n > 0 {
+	if n := envInt(envPollerNum, 0); n > 0 {
 		if err := pollmanager.SetNumLoops(n); err != nil {
 			fmt.Printf("NETPOLL: set poller num %d failed: %v\n", n, err)
 		}
@@ -70,8 +64,6 @@ var (
 	diagWaitCalls        atomic.Int64
 	diagEmptyProbes      atomic.Int64
 	diagGosched          atomic.Int64
-	diagFastBlocks       atomic.Int64
-	diagFastSkips        atomic.Int64
 	diagWaitReadCalls    atomic.Int64
 	diagWaitReadBlocks   atomic.Int64
 	diagFirstStart       atomic.Int64
@@ -131,9 +123,9 @@ func DiagReport() string {
 	if !diagEnabled {
 		return ""
 	}
-	return fmt.Sprintf("netpoll diag: wait=%d empty_probe=%d gosched=%d fast_block=%d fast_skip_gosched=%d wait_read=%d wait_read_block=%d first_start=%d more_data=%d no_trigger=%d submit_would_block=%d%s%s",
+	return fmt.Sprintf("netpoll diag: wait=%d empty_probe=%d gosched=%d wait_read=%d wait_read_block=%d first_start=%d more_data=%d no_trigger=%d submit_would_block=%d%s%s",
 		diagWaitCalls.Load(), diagEmptyProbes.Load(), diagGosched.Load(),
-		diagFastBlocks.Load(), diagFastSkips.Load(), diagWaitReadCalls.Load(),
+		diagWaitReadCalls.Load(),
 		diagWaitReadBlocks.Load(), diagFirstStart.Load(), diagMoreData.Load(),
 		diagNoTrigger.Load(), diagSubmitWouldBlock.Load(), frameReport(), phaseReport())
 }

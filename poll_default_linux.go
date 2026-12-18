@@ -126,27 +126,13 @@ func (p *defaultPoll) readEvents(owners *readerHandoff, startOnFirstCandidate bo
 				diagEmptyProbes.Add(1)
 			}
 			msec = -1
-			if !fastWaitEnabled {
-				if diagEnabled {
-					diagGosched.Add(1)
-				}
-				runtime.Gosched()
-			} else if diagEnabled {
-				diagFastSkips.Add(1)
+			if diagEnabled {
+				diagGosched.Add(1)
 			}
+			runtime.Gosched()
 			continue
 		}
-		if fastWaitEnabled && n < p.size {
-			// The previous batch was not full, so there is no evidence of a
-			// backlog: go straight back to the blocking wait. epoll is level
-			// triggered, so any remaining ready fd still wakes us immediately.
-			if diagEnabled {
-				diagFastBlocks.Add(1)
-			}
-			msec = -1
-		} else {
-			msec = 0
-		}
+		msec = 0
 		if p.Handler(p.events[:n]) {
 			if p.staged.conn != nil {
 				job := p.staged.stagedRequest

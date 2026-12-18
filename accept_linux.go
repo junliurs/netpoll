@@ -2,15 +2,11 @@
 
 package netpoll
 
-import (
-	"os"
-	"strconv"
-	"syscall"
-)
+import "syscall"
 
-var accept4Port, _ = strconv.Atoi(os.Getenv("NETPOLL_ACCEPT4_PORT"))
+var accept4Port = envInt(envAccept4Port, 0)
 
-var delayedACKPort, _ = strconv.Atoi(os.Getenv("NETPOLL_DELAYED_ACK_PORT"))
+var delayedACKPort = envInt(envDelayedACKPort, 0)
 
 // Let the kernel piggyback an ACK on the response when possible. This is
 // a hint at accept time; subsequent ACK decisions remain with the TCP stack.

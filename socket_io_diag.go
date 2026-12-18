@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var socketIOTrace = newSocketIOTrace(os.Getenv("NETPOLL_IO_DIAG_PORT"))
+var socketIOTrace = newSocketIOTrace(envString(envIODiagPort))
 
 type ioCounters struct {
 	read, write                               ioDirection

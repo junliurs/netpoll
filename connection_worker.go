@@ -3,7 +3,6 @@
 package netpoll
 
 import (
-	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -11,8 +10,8 @@ import (
 	"github.com/cloudwego/netpoll/internal/runner"
 )
 
-var connectionWorkerPort = listenerPort("NETPOLL_CONN_WORKER_PORT")
-var workerMinSetting = os.Getenv("NETPOLL_CONN_WORKER_MIN_DISPATCHES")
+var connectionWorkerPort = listenerPort(envConnWorkerPort)
+var workerMinSetting = envString(envConnWorkerMin)
 var connectionWorkerMinDispatches = func() uint8 {
 	n, err := strconv.ParseUint(workerMinSetting, 10, 8)
 	if err != nil {
